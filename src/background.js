@@ -1,7 +1,7 @@
 // background.js
 
 const AMAZON_ASIN_REGEX = /dp\/\d{10}/;
-const DOI_REGEX = /10\.\d{4,9}\/[-._;()/:A-Z0-9]+/gi;
+const DOI_REGEX = /10\.\d{4,9}\/[-._;()/:A-Z0-9]+/i;
 
 const DEFAULT_ANNAS_ARCHIVE_URL = "https://annas-archive.gl/";
 
@@ -96,10 +96,30 @@ const getISBNFromURL = (url) => {
   return match ? match[0].replace("dp/", "") : null;
 };
 
-const getDOIFromURL = (url) => {
-  const match = url.match(DOI_REGEX);
-  return match ? match[0] : null;
+const normalizeDOI = (value) => {
+  if (typeof value !== "string" || !value) return null;
+  let decoded = value;
+  try {
+    decoded = decodeURIComponent(value);
+  } catch {
+    decoded = value;
+  }
+  const match = decoded.match(DOI_REGEX);
+  if (!match) return null;
+  let doi = match[0].replace(/[.,;:\]]+$/, "");
+  while (doi.endsWith(")")) {
+    const opens = (doi.match(/\(/g) || []).length;
+    const closes = (doi.match(/\)/g) || []).length;
+    if (closes > opens) {
+      doi = doi.slice(0, -1).replace(/[.,;:\]]+$/, "");
+    } else {
+      break;
+    }
+  }
+  return doi || null;
 };
+
+const getDOIFromURL = (url) => normalizeDOI(url);
 
 async function resolveBookByISBN(isbn) {
   if (!isbn) {
@@ -146,8 +166,13 @@ async function urlHandler(url, tabID) {
     return await resolveBookByISBN(getISBNFromURL(url));
   }
 
+  const urlDOI = getDOIFromURL(url);
+  if (urlDOI) {
+    return await buildScidbUrl(urlDOI);
+  }
+
   const pageDOI = await getDOIFromTab(tabID, doiExtractorScript);
-  const doi = getDOIFromURL(url) || (pageDOI ? getDOIFromURL(pageDOI) : null);
+  const doi = pageDOI ? getDOIFromURL(pageDOI) : null;
   if (!doi) {
     showNotification("Could not find DOI or ISBN.");
     return null;
@@ -200,30 +225,178 @@ const goodreadsContentScript = `
 `;
 
 const doiExtractorScript = `
+(() => {
+    const doiRegex = /10\\.\\d{4,9}\\/[-._;()/:A-Z0-9]+/i;
+    const metaPriority = [
+        "citation_doi",
+        "prism.doi",
+        "bepress_citation_doi",
+        "dc.identifier.doi",
+        "dc.identifier",
+        "dcterms.identifier",
+        "doi",
+        "rft_id",
+    ];
+    const skipJsonLdKeys = new Set([
+        "citation",
+        "citations",
+        "references",
+        "hasPart",
+        "isRelatedTo",
+    ]);
+    const refSelector = 'section[aria-labelledby*="ref" i], [id*="reference" i], [class*="reference" i], [id*="biblio" i], [class*="biblio" i], [id*="ref-list" i], [class*="ref-list" i], [data-test*="reference" i]';
 
-    var doiRegex = /10\\.\\d{4,9}\\/[-._;()/:A-Z0-9]+/gi;
-
-    function extractDOI() {
-        var links = [...document.querySelectorAll("a[href]")];
-
-        var firstDOILink = links
-            .map(link => link.href)
-            .find(href => href.match(doiRegex));
-
-        if (firstDOILink) {
-            return firstDOILink;
+    function extractFromString(value) {
+        if (typeof value !== "string" || !value) return null;
+        let decoded = value;
+        try {
+            decoded = decodeURIComponent(value);
+        } catch {
+            decoded = value;
         }
-
-        var textMatch = document.body.innerText.match(doiRegex);
-
-        if (textMatch && textMatch.length > 0) {
-            return textMatch[0];
+        const match = decoded.match(doiRegex);
+        if (!match) return null;
+        let doi = match[0].replace(/[.,;:\\]]+$/, "");
+        while (doi.endsWith(")")) {
+            const opens = (doi.match(/\\(/g) || []).length;
+            const closes = (doi.match(/\\)/g) || []).length;
+            if (closes > opens) {
+                doi = doi.slice(0, -1).replace(/[.,;:\\]]+$/, "");
+            } else {
+                break;
+            }
         }
+        return doi || null;
+    }
 
+    function extractFromMetaTags() {
+        const metas = [...document.querySelectorAll("meta[content]")];
+        for (const target of metaPriority) {
+            for (const meta of metas) {
+                const name = (meta.getAttribute("name") || "").toLowerCase();
+                const property = (meta.getAttribute("property") || "").toLowerCase();
+                if (name === target || property === target) {
+                    const doi = extractFromString(meta.getAttribute("content"));
+                    if (doi) return doi;
+                }
+            }
+        }
         return null;
     }
 
-    extractDOI();
+    function extractFromJsonLdValue(value, visited) {
+        if (typeof value === "string") {
+            return extractFromString(value);
+        }
+        if (Array.isArray(value)) {
+            for (const item of value) {
+                const doi = extractFromJsonLdValue(item, visited);
+                if (doi) return doi;
+            }
+            return null;
+        }
+        if (value && typeof value === "object") {
+            if (visited.has(value)) return null;
+            visited.add(value);
+            for (const field of ["value", "@id", "url"]) {
+                if (field in value) {
+                    const doi = extractFromJsonLdValue(value[field], visited);
+                    if (doi) return doi;
+                }
+            }
+        }
+        return null;
+    }
+
+    function extractFromJsonLdNode(node, visited) {
+        if (!node || typeof node !== "object") return null;
+        if (Array.isArray(node)) {
+            for (const item of node) {
+                const doi = extractFromJsonLdNode(item, visited);
+                if (doi) return doi;
+            }
+            return null;
+        }
+        if (visited.has(node)) return null;
+        visited.add(node);
+
+        for (const field of ["doi", "identifier", "sameAs", "@id", "url"]) {
+            if (field in node && !skipJsonLdKeys.has(field)) {
+                const doi = extractFromJsonLdValue(node[field], visited);
+                if (doi) return doi;
+            }
+        }
+        for (const container of ["@graph", "mainEntity", "mainEntityOfPage"]) {
+            if (container in node && !skipJsonLdKeys.has(container)) {
+                const doi = extractFromJsonLdNode(node[container], visited);
+                if (doi) return doi;
+            }
+        }
+        return null;
+    }
+
+    function extractFromJsonLd() {
+        const scripts = [...document.querySelectorAll('script[type="application/ld+json"]')];
+        for (const script of scripts) {
+            try {
+                const parsed = JSON.parse(script.textContent || "");
+                const doi = extractFromJsonLdNode(parsed, new Set());
+                if (doi) return doi;
+            } catch {
+                // Ignore malformed JSON-LD blocks.
+            }
+        }
+        return null;
+    }
+
+    function extractFromCanonicalUrls() {
+        const candidates = [
+            document.querySelector('link[rel="canonical"]')?.getAttribute("href"),
+            document.querySelector('meta[property="og:url"]')?.getAttribute("content"),
+            document.querySelector('meta[name="citation_abstract_html_url"]')?.getAttribute("content"),
+            document.querySelector('meta[name="citation_fulltext_html_url"]')?.getAttribute("content"),
+        ];
+        for (const candidate of candidates) {
+            const doi = extractFromString(candidate);
+            if (doi) return doi;
+        }
+        return null;
+    }
+
+    function extractFromLinks() {
+        const links = [...document.querySelectorAll("a[href]")];
+        const nonRefLinks = links.filter((link) => !link.closest(refSelector));
+
+        for (const link of nonRefLinks) {
+            const href = link.getAttribute("href") || link.href || "";
+            if (/\\b(?:dx\\.)?doi\\.org\\//i.test(href)) {
+                const doi = extractFromString(href);
+                if (doi) return doi;
+            }
+        }
+        for (const link of nonRefLinks) {
+            const doi = extractFromString(link.href || link.getAttribute("href") || "");
+            if (doi) return doi;
+        }
+        for (const link of links) {
+            const doi = extractFromString(link.href || link.getAttribute("href") || "");
+            if (doi) return doi;
+        }
+        return null;
+    }
+
+    function extractDOI() {
+        return (
+            extractFromMetaTags() ||
+            extractFromJsonLd() ||
+            extractFromCanonicalUrls() ||
+            extractFromLinks() ||
+            (document.body ? extractFromString(document.body.innerText) : null)
+        );
+    }
+
+    return extractDOI();
+})();
 `;
 
 // content script to get ISBN from Google Books
